@@ -201,16 +201,28 @@ internal class Program
 
 
     // ========================================================
-    // Standard VK mapping
+    // Keys currently held on Linux
     //
-    // These mappings are used for keys whose VK is unambiguous.
+    // IMPORTANT:
+    //
+    // This tracks the keys that THIS bridge has sent DOWN.
+    //
+    // If OBS loses focus before Windows sends the corresponding
+    // KEYUP, we can explicitly release them on Linux.
+    // ========================================================
+
+    private static readonly HashSet<int> HeldKeys = new();
+
+    private static readonly object HeldKeysLock = new();
+
+
+    // ========================================================
+    // Standard VK mapping
     // ========================================================
 
     private static readonly Dictionary<int, int> VkToEvdev = new()
     {
-        // ----------------------------------------------------
         // Numbers
-        // ----------------------------------------------------
 
         { 0x31, KEY_1 },
         { 0x32, KEY_2 },
@@ -224,9 +236,7 @@ internal class Program
         { 0x30, KEY_0 },
 
 
-        // ----------------------------------------------------
         // Letters
-        // ----------------------------------------------------
 
         { 0x41, KEY_A },
         { 0x42, KEY_B },
@@ -256,9 +266,7 @@ internal class Program
         { 0x5A, KEY_Z },
 
 
-        // ----------------------------------------------------
         // Common
-        // ----------------------------------------------------
 
         { VK_ESCAPE, KEY_ESC },
         { VK_BACK, KEY_BACKSPACE },
@@ -267,9 +275,7 @@ internal class Program
         { VK_SPACE, KEY_SPACE },
 
 
-        // ----------------------------------------------------
         // Navigation
-        // ----------------------------------------------------
 
         { VK_HOME, KEY_HOME },
         { VK_END, KEY_END },
@@ -285,9 +291,7 @@ internal class Program
         { VK_DELETE, KEY_DELETE },
 
 
-        // ----------------------------------------------------
         // Function keys
-        // ----------------------------------------------------
 
         { VK_F1, KEY_F1 },
         { VK_F2, KEY_F2 },
@@ -303,9 +307,7 @@ internal class Program
         { VK_F12, KEY_F12 },
 
 
-        // ----------------------------------------------------
         // Lock keys
-        // ----------------------------------------------------
 
         { VK_CAPITAL, KEY_CAPSLOCK },
         { VK_NUMLOCK, KEY_NUMLOCK },
@@ -315,18 +317,11 @@ internal class Program
 
     // ========================================================
     // Scan code mapping
-    //
-    // Used specifically for modifiers and punctuation where
-    // physical keyboard position matters.
-    //
-    // Windows low-level keyboard hook provides scanCode.
     // ========================================================
 
     private static readonly Dictionary<uint, int> ScanCodeToEvdev = new()
     {
-        // ----------------------------------------------------
-        // Main number row
-        // ----------------------------------------------------
+        // Number row
 
         { 0x02, KEY_1 },
         { 0x03, KEY_2 },
@@ -343,9 +338,7 @@ internal class Program
         { 0x0D, KEY_EQUAL },
 
 
-        // ----------------------------------------------------
         // Q row
-        // ----------------------------------------------------
 
         { 0x10, KEY_Q },
         { 0x11, KEY_W },
@@ -362,9 +355,7 @@ internal class Program
         { 0x1B, KEY_RIGHTBRACE },
 
 
-        // ----------------------------------------------------
         // A row
-        // ----------------------------------------------------
 
         { 0x1E, KEY_A },
         { 0x1F, KEY_S },
@@ -381,9 +372,7 @@ internal class Program
         { 0x29, KEY_GRAVE },
 
 
-        // ----------------------------------------------------
         // Z row
-        // ----------------------------------------------------
 
         { 0x2C, KEY_Z },
         { 0x2D, KEY_X },
@@ -398,38 +387,22 @@ internal class Program
         { 0x35, KEY_SLASH },
 
 
-        // ----------------------------------------------------
         // Modifiers
-        // ----------------------------------------------------
 
-        // Left Ctrl
         { 0x1D, KEY_LEFTCTRL },
-
-        // Right Ctrl uses extended scan code E01D
         { 0x11D, KEY_RIGHTCTRL },
 
-        // Left Alt
         { 0x38, KEY_LEFTALT },
-
-        // Right Alt
         { 0x138, KEY_RIGHTALT },
 
-        // Left Shift
         { 0x2A, KEY_LEFTSHIFT },
-
-        // Right Shift
         { 0x36, KEY_RIGHTSHIFT },
 
-        // Left Windows
         { 0x15B, KEY_LEFTMETA },
-
-        // Right Windows
         { 0x15C, KEY_RIGHTMETA },
 
 
-        // ----------------------------------------------------
         // Other
-        // ----------------------------------------------------
 
         { 0x01, KEY_ESC },
         { 0x0E, KEY_BACKSPACE },
@@ -456,53 +429,147 @@ internal class Program
 
 
     // ========================================================
+    // Release all currently held keys
+    // ========================================================
+
+    private static void ReleaseAllKeys()
+    {
+        int[] keys;
+
+        lock (HeldKeysLock)
+        {
+            if (HeldKeys.Count == 0)
+                return;
+
+            keys = new int[HeldKeys.Count];
+            HeldKeys.CopyTo(keys);
+            HeldKeys.Clear();
+        }
+
+
+        Console.WriteLine(
+            $"[OBS] Releasing {keys.Length} held key(s)."
+        );
+
+
+        foreach (int key in keys)
+        {
+            SendKey(
+                key,
+                0
+            );
+
+            Console.WriteLine(
+                $"[RELEASE] EVDEV={key}"
+            );
+        }
+    }
+
+
+    // ========================================================
+    // Update OBS foreground state
+    // ========================================================
+
+    private static void SetObsForeground(
+        bool state
+    )
+    {
+        bool previous =
+            obsForeground;
+
+        if (previous == state)
+            return;
+
+
+        obsForeground = state;
+
+
+        if (state)
+        {
+            Console.WriteLine(
+                "[OBS] foreground -> " +
+                "INPUT BRIDGE ACTIVE"
+            );
+        }
+        else
+        {
+            Console.WriteLine(
+                "[OBS] background -> " +
+                "INPUT BRIDGE INACTIVE"
+            );
+
+
+            // ------------------------------------------------
+            // CRITICAL:
+            //
+            // OBS lost focus.
+            //
+            // Immediately release everything that the bridge
+            // believes is currently held on Linux.
+            // ------------------------------------------------
+
+            ReleaseAllKeys();
+        }
+    }
+
+
+    // ========================================================
     // OBS foreground watcher
     // ========================================================
 
     private static void WatchObs()
     {
-        bool lastState = false;
+        bool lastState =
+            false;
+
 
         while (true)
         {
-            bool currentState = IsObsForeground();
+            bool currentState =
+                IsObsForeground();
 
-            if (currentState != lastState)
-            {
-                lastState = currentState;
-                obsForeground = currentState;
 
-                Console.WriteLine(
-                    currentState
-                        ? "[OBS] foreground -> INPUT BRIDGE ACTIVE"
-                        : "[OBS] background -> INPUT BRIDGE INACTIVE"
-                );
-            }
+            SetObsForeground(
+                currentState
+            );
 
-            Thread.Sleep(100);
+
+            lastState =
+                currentState;
+
+
+            Thread.Sleep(50);
         }
     }
 
 
     private static bool IsObsForeground()
     {
-        IntPtr hwnd = GetForegroundWindow();
+        IntPtr hwnd =
+            GetForegroundWindow();
+
 
         if (hwnd == IntPtr.Zero)
             return false;
+
 
         GetWindowThreadProcessId(
             hwnd,
             out uint pid
         );
 
+
         if (pid == 0)
             return false;
+
 
         try
         {
             using Process process =
-                Process.GetProcessById((int)pid);
+                Process.GetProcessById(
+                    (int)pid
+                );
+
 
             return process.ProcessName.Equals(
                 ObsProcessName,
@@ -523,7 +590,10 @@ internal class Program
     private static void SetupUdp()
     {
         IPAddress[] addresses =
-            Dns.GetHostAddresses(LinuxHost);
+            Dns.GetHostAddresses(
+                LinuxHost
+            );
+
 
         if (addresses.Length == 0)
         {
@@ -532,18 +602,25 @@ internal class Program
             );
         }
 
-        // Prefer IPv4 because the receiver listens on UDP/IPv4.
-        IPAddress? ipv4 = null;
+
+        IPAddress? ipv4 =
+            null;
+
 
         foreach (IPAddress address in addresses)
         {
-            if (address.AddressFamily ==
-                AddressFamily.InterNetwork)
+            if (
+                address.AddressFamily ==
+                AddressFamily.InterNetwork
+            )
             {
-                ipv4 = address;
+                ipv4 =
+                    address;
+
                 break;
             }
         }
+
 
         if (ipv4 == null)
         {
@@ -552,14 +629,19 @@ internal class Program
             );
         }
 
-        linuxEndpoint = new IPEndPoint(
-            ipv4,
-            LinuxPort
-        );
 
-        udp = new UdpClient(
-            AddressFamily.InterNetwork
-        );
+        linuxEndpoint =
+            new IPEndPoint(
+                ipv4,
+                LinuxPort
+            );
+
+
+        udp =
+            new UdpClient(
+                AddressFamily.InterNetwork
+            );
+
 
         Console.WriteLine(
             $"Linux target: {linuxEndpoint}"
@@ -572,14 +654,24 @@ internal class Program
         int value
     )
     {
-        if (udp == null || linuxEndpoint == null)
+        if (
+            udp == null ||
+            linuxEndpoint == null
+        )
+        {
             return;
+        }
+
 
         string message =
             $"{evdev} {value}";
 
+
         byte[] data =
-            Encoding.ASCII.GetBytes(message);
+            Encoding.ASCII.GetBytes(
+                message
+            );
+
 
         try
         {
@@ -593,6 +685,33 @@ internal class Program
         {
             // Never allow network errors to break
             // the keyboard hook.
+        }
+    }
+
+
+    // ========================================================
+    // Track key state
+    // ========================================================
+
+    private static void TrackKey(
+        int evdev,
+        int value
+    )
+    {
+        lock (HeldKeysLock)
+        {
+            if (value != 0)
+            {
+                HeldKeys.Add(
+                    evdev
+                );
+            }
+            else
+            {
+                HeldKeys.Remove(
+                    evdev
+                );
+            }
         }
     }
 
@@ -626,9 +745,33 @@ internal class Program
 
 
         // ----------------------------------------------------
+        // IMPORTANT:
+        //
+        // Re-check OBS state on every keyboard event.
+        //
+        // This closes the small race window between the
+        // foreground watcher polling intervals.
+        // ----------------------------------------------------
+
+        bool actualObsForeground =
+            IsObsForeground();
+
+
+        if (
+            actualObsForeground !=
+            obsForeground
+        )
+        {
+            SetObsForeground(
+                actualObsForeground
+            );
+        }
+
+
+        // ----------------------------------------------------
         // OBS not focused:
         //
-        // completely transparent.
+        // Completely transparent.
         // ----------------------------------------------------
 
         if (!obsForeground)
@@ -646,12 +789,16 @@ internal class Program
             wParam == (IntPtr)WM_KEYDOWN ||
             wParam == (IntPtr)WM_SYSKEYDOWN;
 
+
         bool keyUp =
             wParam == (IntPtr)WM_KEYUP ||
             wParam == (IntPtr)WM_SYSKEYUP;
 
 
-        if (!keyDown && !keyUp)
+        if (
+            !keyDown &&
+            !keyUp
+        )
         {
             return CallNextHookEx(
                 IntPtr.Zero,
@@ -671,20 +818,18 @@ internal class Program
         int vkCode =
             (int)keyboard.vkCode;
 
+
         uint scanCode =
             keyboard.scanCode;
 
 
         // ----------------------------------------------------
         // Extended scan code
-        //
-        // Windows gives the extended-key information in flags.
-        //
-        // Prefix E0 is represented by adding 0x100.
         // ----------------------------------------------------
 
         bool extended =
             (keyboard.flags & LLKHF_EXTENDED) != 0;
+
 
         uint physicalScanCode =
             extended
@@ -694,20 +839,24 @@ internal class Program
 
         // ----------------------------------------------------
         // Resolve Linux key code.
-        //
-        // First try physical scan code.
-        // Then fall back to VK.
         // ----------------------------------------------------
 
         int linuxKeyCode;
 
-        if (!ScanCodeToEvdev.TryGetValue(
-            physicalScanCode,
-            out linuxKeyCode))
+
+        if (
+            !ScanCodeToEvdev.TryGetValue(
+                physicalScanCode,
+                out linuxKeyCode
+            )
+        )
         {
-            if (!VkToEvdev.TryGetValue(
-                vkCode,
-                out linuxKeyCode))
+            if (
+                !VkToEvdev.TryGetValue(
+                    vkCode,
+                    out linuxKeyCode
+                )
+            )
             {
                 Console.WriteLine(
                     $"VK=0x{vkCode:X2} " +
@@ -716,15 +865,17 @@ internal class Program
                     $"{(keyDown ? "DOWN" : "UP")}"
                 );
 
-                // Still swallow it because OBS has
-                // exclusive keyboard ownership.
+
+                // OBS owns the keyboard while focused.
                 return (IntPtr)1;
             }
         }
 
 
         int value =
-            keyDown ? 1 : 0;
+            keyDown
+                ? 1
+                : 0;
 
 
         // ----------------------------------------------------
@@ -732,6 +883,19 @@ internal class Program
         // ----------------------------------------------------
 
         SendKey(
+            linuxKeyCode,
+            value
+        );
+
+
+        // ----------------------------------------------------
+        // Track state AFTER sending.
+        //
+        // This means HeldKeys always describes the state
+        // that we believe exists on the Linux side.
+        // ----------------------------------------------------
+
+        TrackKey(
             linuxKeyCode,
             value
         );
@@ -746,11 +910,7 @@ internal class Program
 
 
         // ----------------------------------------------------
-        // IMPORTANT:
-        //
-        // OBS foreground means Linux owns the keyboard.
-        //
-        // Never pass the original event to Windows.
+        // OBS owns the keyboard.
         // ----------------------------------------------------
 
         return (IntPtr)1;
@@ -787,14 +947,17 @@ internal class Program
             "Keyboard message loop started."
         );
 
+
         while (true)
         {
-            int result = GetMessage(
-                out MSG msg,
-                IntPtr.Zero,
-                0,
-                0
-            );
+            int result =
+                GetMessage(
+                    out MSG msg,
+                    IntPtr.Zero,
+                    0,
+                    0
+                );
+
 
             if (result == -1)
             {
@@ -805,14 +968,17 @@ internal class Program
                 break;
             }
 
+
             if (result == 0)
             {
                 break;
             }
 
+
             TranslateMessage(
                 ref msg
             );
+
 
             DispatchMessage(
                 ref msg
@@ -934,6 +1100,7 @@ internal class Program
             "OBS Input Bridge Windows ARM64"
         );
 
+
         Console.WriteLine(
             $"Target: {LinuxHost}:{LinuxPort}"
         );
@@ -962,11 +1129,14 @@ internal class Program
         // ----------------------------------------------------
 
         Thread obsWatcher =
-            new Thread(WatchObs)
+            new Thread(
+                WatchObs
+            )
             {
                 IsBackground = true,
                 Name = "OBS Foreground Watcher"
             };
+
 
         obsWatcher.Start();
 
@@ -975,7 +1145,9 @@ internal class Program
         // Keyboard hook
         // ----------------------------------------------------
 
-        hookCallback = KeyboardHook;
+        hookCallback =
+            KeyboardHook;
+
 
         hookHandle =
             SetWindowsHookEx(
@@ -986,16 +1158,21 @@ internal class Program
             );
 
 
-        if (hookHandle == IntPtr.Zero)
+        if (
+            hookHandle ==
+            IntPtr.Zero
+        )
         {
             Console.WriteLine(
                 "ERROR: Failed to install keyboard hook."
             );
 
+
             Console.WriteLine(
                 $"Win32 error: " +
                 $"{Marshal.GetLastWin32Error()}"
             );
+
 
             return;
         }
@@ -1017,14 +1194,23 @@ internal class Program
         // Cleanup
         // ----------------------------------------------------
 
-        if (hookHandle != IntPtr.Zero)
+        ReleaseAllKeys();
+
+
+        if (
+            hookHandle !=
+            IntPtr.Zero
+        )
         {
             UnhookWindowsHookEx(
                 hookHandle
             );
 
-            hookHandle = IntPtr.Zero;
+
+            hookHandle =
+                IntPtr.Zero;
         }
+
 
         udp?.Dispose();
     }
