@@ -201,11 +201,15 @@ internal class Program
 
 
     // ========================================================
-    // Linux-side key state
+    // Keys currently held by Linux
     //
-    // Every key that has been sent as DOWN is tracked here.
+    // IMPORTANT:
     //
-    // This is the authoritative state of the bridge.
+    // This tracks the keys that WE have sent as DOWN
+    // and have not yet sent as UP.
+    //
+    // If OBS loses focus before Windows delivers KEYUP,
+    // ReleaseAllKeys() will release them explicitly.
     // ========================================================
 
     private static readonly HashSet<int> pressedKeys = new();
@@ -219,6 +223,8 @@ internal class Program
 
     private static readonly Dictionary<int, int> VkToEvdev = new()
     {
+        // Numbers
+
         { 0x31, KEY_1 },
         { 0x32, KEY_2 },
         { 0x33, KEY_3 },
@@ -229,6 +235,9 @@ internal class Program
         { 0x38, KEY_8 },
         { 0x39, KEY_9 },
         { 0x30, KEY_0 },
+
+
+        // Letters
 
         { 0x41, KEY_A },
         { 0x42, KEY_B },
@@ -257,11 +266,17 @@ internal class Program
         { 0x59, KEY_Y },
         { 0x5A, KEY_Z },
 
+
+        // Common
+
         { VK_ESCAPE, KEY_ESC },
         { VK_BACK, KEY_BACKSPACE },
         { VK_TAB, KEY_TAB },
         { VK_RETURN, KEY_ENTER },
         { VK_SPACE, KEY_SPACE },
+
+
+        // Navigation
 
         { VK_HOME, KEY_HOME },
         { VK_END, KEY_END },
@@ -276,6 +291,9 @@ internal class Program
         { VK_INSERT, KEY_INSERT },
         { VK_DELETE, KEY_DELETE },
 
+
+        // Function keys
+
         { VK_F1, KEY_F1 },
         { VK_F2, KEY_F2 },
         { VK_F3, KEY_F3 },
@@ -289,6 +307,9 @@ internal class Program
         { VK_F11, KEY_F11 },
         { VK_F12, KEY_F12 },
 
+
+        // Lock keys
+
         { VK_CAPITAL, KEY_CAPSLOCK },
         { VK_NUMLOCK, KEY_NUMLOCK },
         { VK_SCROLL, KEY_SCROLLLOCK },
@@ -296,11 +317,13 @@ internal class Program
 
 
     // ========================================================
-    // Physical scan code mapping
+    // Scan code mapping
     // ========================================================
 
     private static readonly Dictionary<uint, int> ScanCodeToEvdev = new()
     {
+        // Number row
+
         { 0x02, KEY_1 },
         { 0x03, KEY_2 },
         { 0x04, KEY_3 },
@@ -314,6 +337,9 @@ internal class Program
 
         { 0x0C, KEY_MINUS },
         { 0x0D, KEY_EQUAL },
+
+
+        // Q row
 
         { 0x10, KEY_Q },
         { 0x11, KEY_W },
@@ -329,6 +355,9 @@ internal class Program
         { 0x1A, KEY_LEFTBRACE },
         { 0x1B, KEY_RIGHTBRACE },
 
+
+        // A row
+
         { 0x1E, KEY_A },
         { 0x1F, KEY_S },
         { 0x20, KEY_D },
@@ -343,6 +372,9 @@ internal class Program
         { 0x28, KEY_APOSTROPHE },
         { 0x29, KEY_GRAVE },
 
+
+        // Z row
+
         { 0x2C, KEY_Z },
         { 0x2D, KEY_X },
         { 0x2E, KEY_C },
@@ -355,6 +387,9 @@ internal class Program
         { 0x34, KEY_DOT },
         { 0x35, KEY_SLASH },
 
+
+        // Modifiers
+
         { 0x1D, KEY_LEFTCTRL },
         { 0x11D, KEY_RIGHTCTRL },
 
@@ -366,6 +401,9 @@ internal class Program
 
         { 0x15B, KEY_LEFTMETA },
         { 0x15C, KEY_RIGHTMETA },
+
+
+        // Other
 
         { 0x01, KEY_ESC },
         { 0x0E, KEY_BACKSPACE },
@@ -392,6 +430,38 @@ internal class Program
 
 
     // ========================================================
+    // Release every key currently owned by the bridge
+    // ========================================================
+
+    private static void ReleaseAllKeys()
+    {
+        lock (keyStateLock)
+        {
+            if (pressedKeys.Count == 0)
+                return;
+
+            Console.WriteLine(
+                $"[KEYBOARD] Releasing {pressedKeys.Count} held key(s)"
+            );
+
+            foreach (int key in pressedKeys)
+            {
+                SendKey(
+                    key,
+                    0
+                );
+
+                Console.WriteLine(
+                    $"[KEYBOARD] FORCE UP EVDEV={key}"
+                );
+            }
+
+            pressedKeys.Clear();
+        }
+    }
+
+
+    // ========================================================
     // OBS foreground watcher
     // ========================================================
 
@@ -401,45 +471,52 @@ internal class Program
 
         while (true)
         {
-            bool currentState = IsObsForeground();
+            bool currentState =
+                IsObsForeground();
 
             if (currentState != lastState)
             {
                 lastState = currentState;
 
-                // ------------------------------------------------
-                // OBS lost focus.
-                //
-                // Release Linux state BEFORE changing
-                // obsForeground.
-                // ------------------------------------------------
-
-                if (!currentState)
+                if (currentState)
                 {
+                    obsForeground = true;
+
                     Console.WriteLine(
-                        "[OBS] foreground lost -> releasing all keys"
+                        "[OBS] foreground -> INPUT BRIDGE ACTIVE"
+                    );
+                }
+                else
+                {
+                    // IMPORTANT:
+                    //
+                    // Disable input ownership first.
+                    //
+                    // After this point, new keyboard events
+                    // are no longer bridged.
+                    //
+                    // Then release every key that Linux still
+                    // believes is pressed.
+
+                    obsForeground = false;
+
+                    Console.WriteLine(
+                        "[OBS] background -> INPUT BRIDGE INACTIVE"
                     );
 
                     ReleaseAllKeys();
                 }
-
-                obsForeground = currentState;
-
-                Console.WriteLine(
-                    currentState
-                        ? "[OBS] foreground -> INPUT BRIDGE ACTIVE"
-                        : "[OBS] background -> INPUT BRIDGE INACTIVE"
-                );
             }
 
-            Thread.Sleep(20);
+            Thread.Sleep(50);
         }
     }
 
 
     private static bool IsObsForeground()
     {
-        IntPtr hwnd = GetForegroundWindow();
+        IntPtr hwnd =
+            GetForegroundWindow();
 
         if (hwnd == IntPtr.Zero)
             return false;
@@ -455,7 +532,9 @@ internal class Program
         try
         {
             using Process process =
-                Process.GetProcessById((int)pid);
+                Process.GetProcessById(
+                    (int)pid
+                );
 
             return process.ProcessName.Equals(
                 ObsProcessName,
@@ -476,7 +555,9 @@ internal class Program
     private static void SetupUdp()
     {
         IPAddress[] addresses =
-            Dns.GetHostAddresses(LinuxHost);
+            Dns.GetHostAddresses(
+                LinuxHost
+            );
 
         if (addresses.Length == 0)
         {
@@ -504,14 +585,16 @@ internal class Program
             );
         }
 
-        linuxEndpoint = new IPEndPoint(
-            ipv4,
-            LinuxPort
-        );
+        linuxEndpoint =
+            new IPEndPoint(
+                ipv4,
+                LinuxPort
+            );
 
-        udp = new UdpClient(
-            AddressFamily.InterNetwork
-        );
+        udp =
+            new UdpClient(
+                AddressFamily.InterNetwork
+            );
 
         Console.WriteLine(
             $"Linux target: {linuxEndpoint}"
@@ -519,58 +602,24 @@ internal class Program
     }
 
 
-    // ========================================================
-    // Raw UDP send
-    //
-    // Does NOT touch key state.
-    // Used by ReleaseAllKeys().
-    // ========================================================
-
-    private static void SendKeyRaw(
-        int evdev,
-        int value
-    )
-    {
-        if (udp == null || linuxEndpoint == null)
-            return;
-
-        string message =
-            $"{evdev} {value}";
-
-        byte[] data =
-            Encoding.ASCII.GetBytes(message);
-
-        try
-        {
-            udp.Send(
-                data,
-                data.Length,
-                linuxEndpoint
-            );
-        }
-        catch
-        {
-        }
-    }
-
-
-    // ========================================================
-    // Send key + update bridge state
-    // ========================================================
-
     private static void SendKey(
         int evdev,
         int value
     )
     {
-        if (udp == null || linuxEndpoint == null)
+        if (udp == null ||
+            linuxEndpoint == null)
+        {
             return;
+        }
 
         string message =
             $"{evdev} {value}";
 
         byte[] data =
-            Encoding.ASCII.GetBytes(message);
+            Encoding.ASCII.GetBytes(
+                message
+            );
 
         try
         {
@@ -579,58 +628,11 @@ internal class Program
                 data.Length,
                 linuxEndpoint
             );
-
-            lock (keyStateLock)
-            {
-                if (value == 1)
-                {
-                    pressedKeys.Add(evdev);
-                }
-                else
-                {
-                    pressedKeys.Remove(evdev);
-                }
-            }
         }
         catch
         {
-            // Network errors must never break the hook.
-        }
-    }
-
-
-    // ========================================================
-    // Release every key currently held by Linux
-    // ========================================================
-
-    private static void ReleaseAllKeys()
-    {
-        int[] keys;
-
-        lock (keyStateLock)
-        {
-            if (pressedKeys.Count == 0)
-                return;
-
-            keys = pressedKeys.ToArray();
-
-            pressedKeys.Clear();
-        }
-
-        Console.WriteLine(
-            $"[OBS] releasing {keys.Length} key(s)"
-        );
-
-        foreach (int key in keys)
-        {
-            Console.WriteLine(
-                $"[OBS] RELEASE EVDEV={key}"
-            );
-
-            SendKeyRaw(
-                key,
-                0
-            );
+            // Never allow network errors to break
+            // the keyboard hook.
         }
     }
 
@@ -664,9 +666,10 @@ internal class Program
 
 
         // ----------------------------------------------------
-        // OBS is not focused.
+        // OBS not focused.
         //
-        // Windows owns the keyboard again.
+        // The watcher already released all keys when focus
+        // changed, so we simply stop forwarding input.
         // ----------------------------------------------------
 
         if (!obsForeground)
@@ -713,8 +716,13 @@ internal class Program
             keyboard.scanCode;
 
 
+        // ----------------------------------------------------
+        // Extended scan code
+        // ----------------------------------------------------
+
         bool extended =
-            (keyboard.flags & LLKHF_EXTENDED) != 0;
+            (keyboard.flags &
+             LLKHF_EXTENDED) != 0;
 
         uint physicalScanCode =
             extended
@@ -722,15 +730,22 @@ internal class Program
                 : scanCode;
 
 
+        // ----------------------------------------------------
+        // Resolve Linux key code.
+        //
+        // Physical scan code first.
+        // VK fallback second.
+        // ----------------------------------------------------
+
         int linuxKeyCode;
 
         if (!ScanCodeToEvdev.TryGetValue(
-            physicalScanCode,
-            out linuxKeyCode))
+                physicalScanCode,
+                out linuxKeyCode))
         {
             if (!VkToEvdev.TryGetValue(
-                vkCode,
-                out linuxKeyCode))
+                    vkCode,
+                    out linuxKeyCode))
             {
                 Console.WriteLine(
                     $"VK=0x{vkCode:X2} " +
@@ -739,7 +754,8 @@ internal class Program
                     $"{(keyDown ? "DOWN" : "UP")}"
                 );
 
-                // OBS has exclusive ownership.
+                // OBS owns the keyboard while focused.
+                // Swallow unmapped events too.
                 return (IntPtr)1;
             }
         }
@@ -748,6 +764,39 @@ internal class Program
         int value =
             keyDown ? 1 : 0;
 
+
+        // ----------------------------------------------------
+        // Update bridge-owned key state.
+        //
+        // IMPORTANT:
+        //
+        // DOWN -> add
+        // UP   -> remove
+        //
+        // If focus disappears before UP arrives,
+        // ReleaseAllKeys() will handle it.
+        // ----------------------------------------------------
+
+        lock (keyStateLock)
+        {
+            if (keyDown)
+            {
+                pressedKeys.Add(
+                    linuxKeyCode
+                );
+            }
+            else if (keyUp)
+            {
+                pressedKeys.Remove(
+                    linuxKeyCode
+                );
+            }
+        }
+
+
+        // ----------------------------------------------------
+        // Send to Linux.
+        // ----------------------------------------------------
 
         SendKey(
             linuxKeyCode,
@@ -764,7 +813,7 @@ internal class Program
 
 
         // ----------------------------------------------------
-        // OBS owns the keyboard.
+        // OBS foreground means Linux owns the keyboard.
         // ----------------------------------------------------
 
         return (IntPtr)1;
@@ -803,12 +852,13 @@ internal class Program
 
         while (true)
         {
-            int result = GetMessage(
-                out MSG msg,
-                IntPtr.Zero,
-                0,
-                0
-            );
+            int result =
+                GetMessage(
+                    out MSG msg,
+                    IntPtr.Zero,
+                    0,
+                    0
+                );
 
             if (result == -1)
             {
@@ -820,9 +870,7 @@ internal class Program
             }
 
             if (result == 0)
-            {
                 break;
-            }
 
             TranslateMessage(
                 ref msg
@@ -989,7 +1037,8 @@ internal class Program
         // Keyboard hook
         // ----------------------------------------------------
 
-        hookCallback = KeyboardHook;
+        hookCallback =
+            KeyboardHook;
 
         hookHandle =
             SetWindowsHookEx(
@@ -1031,7 +1080,11 @@ internal class Program
         // Cleanup
         // ----------------------------------------------------
 
+        // Always release anything that Linux might still
+        // consider pressed before exiting.
+
         ReleaseAllKeys();
+
 
         if (hookHandle != IntPtr.Zero)
         {
@@ -1039,8 +1092,10 @@ internal class Program
                 hookHandle
             );
 
-            hookHandle = IntPtr.Zero;
+            hookHandle =
+                IntPtr.Zero;
         }
+
 
         udp?.Dispose();
     }
